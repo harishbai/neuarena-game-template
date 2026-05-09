@@ -131,16 +131,32 @@ jobs:
           SLUG="${{ steps.config.outputs.slug }}"
           ENV="${{ steps.env.outputs.env_name }}"
 
-          # For staging: deploy to staging slot; for production: deploy to production
+          # Capture output to extract the real deployed URL
+          # (Azure sanitizes env names — strips hyphens, truncates — making URL calculation unreliable)
           if [ "$ENV" = "production" ]; then
-            npx --yes @azure/static-web-apps-cli deploy dist \
+            DEPLOY_OUT=$(npx --yes @azure/static-web-apps-cli deploy dist \
               --deployment-token "${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_GAMES_HUB }}" \
-              --env production
+              --env production 2>&1)
           else
-            npx --yes @azure/static-web-apps-cli deploy dist \
+            DEPLOY_OUT=$(npx --yes @azure/static-web-apps-cli deploy dist \
               --deployment-token "${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_GAMES_HUB }}" \
-              --env "staging-$SLUG"
+              --env "staging-$SLUG" 2>&1)
           fi
+          echo "$DEPLOY_OUT"
+
+          # Extract the deployed URL from SWA CLI output
+          GAME_URL=$(echo "$DEPLOY_OUT" | grep -oP 'https://[^\s"]+\.azurestaticapps\.net' | tail -1)
+          if [ -z "$GAME_URL" ]; then
+            if [ "$ENV" = "production" ]; then
+              GAME_URL="${{ secrets.NEUARENA_GAMES_HUB_BASE_URL }}"
+            else
+              echo "⚠️  Could not extract staging URL from deploy output — using placeholder"
+              GAME_URL="https://neuarena-games-hub-staging-${SLUG}.azurestaticapps.net"
+            fi
+          fi
+
+          echo "game_url=$GAME_URL" >> $GITHUB_OUTPUT
+          echo "Deployed URL: $GAME_URL"
         timeout-minutes: 5
 
       # ── Register game in NeuArena ───────────────────────────────────────────
@@ -152,13 +168,11 @@ jobs:
           CONTENT_TYPE="${{ steps.config.outputs.contentType }}"
           ENV="${{ steps.env.outputs.env_name }}"
           API_URL="${{ steps.env.outputs.api_url }}"
+          GAME_URL="${{ steps.deploy.outputs.game_url }}"
 
-          # Build the game URL (Azure SWA slot URL pattern)
-          SWA_BASE="${{ secrets.NEUARENA_GAMES_HUB_BASE_URL }}"
-          if [ "$ENV" = "production" ]; then
-            GAME_URL="${SWA_BASE}"
-          else
-            GAME_URL="${SWA_BASE//.azurestaticapps.net/-staging-${SLUG}.azurestaticapps.net}"
+          if [ -z "$GAME_URL" ]; then
+            echo "❌ No game URL available from deploy step — skipping registration"
+            exit 1
           fi
 
           echo "Registering: $NAME ($SLUG) → $GAME_URL"
