@@ -1,0 +1,187 @@
+name: NeuArena Auto-Deploy
+
+# Triggers:
+#   staging branch → deploys to staging slot + registers with staging API
+#   main branch    → deploys to production slot + registers with production API
+on:
+  push:
+    branches:
+      - staging
+      - main
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    name: Build, Deploy & Register
+
+    steps:
+      - uses: actions/checkout@v3
+
+      # ── Read game config ────────────────────────────────────────────────────
+      - name: Read neuarena.config.json
+        id: config
+        run: |
+          SLUG=$(cat neuarena.config.json | python3 -c "import sys,json; c=json.load(sys.stdin); print(c['slug'])")
+          NAME=$(cat neuarena.config.json | python3 -c "import sys,json; c=json.load(sys.stdin); print(c['name'])")
+          CONTENT_TYPE=$(cat neuarena.config.json | python3 -c "import sys,json; c=json.load(sys.stdin); print(c.get('contentType','question_bank'))")
+          echo "slug=$SLUG"         >> $GITHUB_OUTPUT
+          echo "name=$NAME"         >> $GITHUB_OUTPUT
+          echo "contentType=$CONTENT_TYPE" >> $GITHUB_OUTPUT
+          echo "Game: $NAME ($SLUG)"
+
+      # ── Determine environment ───────────────────────────────────────────────
+      - name: Set environment
+        id: env
+        run: |
+          if [ "${{ github.ref_name }}" = "main" ]; then
+            echo "env_name=production"      >> $GITHUB_OUTPUT
+            echo "api_url=${{ secrets.NEUARENA_API_URL_PROD }}"       >> $GITHUB_OUTPUT
+          else
+            echo "env_name=staging"         >> $GITHUB_OUTPUT
+            echo "api_url=${{ secrets.NEUARENA_API_URL_STAGING }}"    >> $GITHUB_OUTPUT
+          fi
+
+      # ── Auto-fix: convert TanStack Start → Vite SPA if needed ───────────────
+      # This runs silently if the correct template was used (no changes needed).
+      # If Lovable generated TanStack Start, it auto-fixes the build config.
+      - name: Auto-fix Vite config (if TanStack Start detected)
+        run: |
+          if grep -q "lovable.dev/vite-tanstack-config\|@tanstack/react-start" vite.config.ts 2>/dev/null; then
+            echo "⚠️  TanStack Start detected — auto-converting to Vite SPA..."
+
+            # Replace vite.config.ts
+            cat > vite.config.ts << 'VITEEOF'
+          import { defineConfig } from 'vite'
+          import react from '@vitejs/plugin-react'
+          import tailwindcss from '@tailwindcss/vite'
+          import tsconfigPaths from 'vite-tsconfig-paths'
+          export default defineConfig({ plugins: [react(), tailwindcss(), tsconfigPaths()] })
+          VITEEOF
+
+            # Create index.html if missing
+            if [ ! -f index.html ]; then
+              cat > index.html << 'HTMLEOF'
+          <!DOCTYPE html>
+          <html lang="en">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1" />
+              <title>NeuArena Game</title>
+              <script src="https://brave-bay-05026d900.7.azurestaticapps.net/sdk.js"></script>
+            </head>
+            <body>
+              <div id="root"></div>
+              <script type="module" src="/src/main.tsx"></script>
+            </body>
+          </html>
+          HTMLEOF
+            fi
+
+            # Verify src/Game.tsx exists (game developer must provide this)
+            if [ ! -f src/Game.tsx ]; then
+              echo "❌ ERROR: src/Game.tsx not found."
+              echo "   TanStack Start was detected and auto-fixed, but src/Game.tsx is required."
+              echo "   Please create src/Game.tsx exporting your main Game component."
+              echo "   Use the NeuArena game template as a starting point:"
+              echo "   https://github.com/harishbai/neuarena-game-template"
+              exit 1
+            fi
+
+            # Create src/main.tsx if missing
+            if [ ! -f src/main.tsx ]; then
+              cat > src/main.tsx << 'MAINEOF'
+          import { StrictMode } from 'react'
+          import { createRoot } from 'react-dom/client'
+          import { Game } from './Game'
+          createRoot(document.getElementById('root')!).render(<StrictMode><Game /></StrictMode>)
+          MAINEOF
+            fi
+
+            echo "✅ Auto-fix complete — building as standard Vite SPA"
+          else
+            echo "✅ Vite config is correct — no auto-fix needed"
+          fi
+
+      # ── Install & Build ─────────────────────────────────────────────────────
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build
+        run: npm run build
+
+      # ── Check deployment token ──────────────────────────────────────────────
+      - name: Check deployment token
+        run: |
+          if [ -z "${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_GAMES_HUB }}" ]; then
+            echo "❌ ERROR: AZURE_STATIC_WEB_APPS_API_TOKEN_GAMES_HUB secret is not set."
+            echo "   Add this secret to your repo: Settings → Secrets → Actions"
+            echo "   Get the token from Azure Portal → neuarena-games-hub SWA → Manage deployment token"
+            exit 1
+          fi
+
+      # ── Deploy to Azure SWA (shared games hub) ──────────────────────────────
+      - name: Deploy to Azure SWA
+        id: deploy
+        run: |
+          SLUG="${{ steps.config.outputs.slug }}"
+          ENV="${{ steps.env.outputs.env_name }}"
+
+          # For staging: deploy to staging slot; for production: deploy to production
+          if [ "$ENV" = "production" ]; then
+            npx --yes @azure/static-web-apps-cli deploy dist \
+              --deployment-token "${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_GAMES_HUB }}" \
+              --env production
+          else
+            npx --yes @azure/static-web-apps-cli deploy dist \
+              --deployment-token "${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN_GAMES_HUB }}" \
+              --env "staging-$SLUG"
+          fi
+        timeout-minutes: 5
+
+      # ── Register game in NeuArena ───────────────────────────────────────────
+      # This makes the game appear in Admin → Games Library automatically.
+      - name: Register game in NeuArena
+        run: |
+          SLUG="${{ steps.config.outputs.slug }}"
+          NAME="${{ steps.config.outputs.name }}"
+          CONTENT_TYPE="${{ steps.config.outputs.contentType }}"
+          ENV="${{ steps.env.outputs.env_name }}"
+          API_URL="${{ steps.env.outputs.api_url }}"
+
+          # Build the game URL (Azure SWA slot URL pattern)
+          SWA_BASE="${{ secrets.NEUARENA_GAMES_HUB_BASE_URL }}"
+          if [ "$ENV" = "production" ]; then
+            GAME_URL="${SWA_BASE}"
+          else
+            GAME_URL="${SWA_BASE//.azurestaticapps.net/-staging-${SLUG}.azurestaticapps.net}"
+          fi
+
+          echo "Registering: $NAME ($SLUG) → $GAME_URL"
+
+          HTTP_STATUS=$(curl -s -o /tmp/register_response.json -w "%{http_code}" \
+            -X POST "${API_URL}/api/games/register-deployment" \
+            -H "Content-Type: application/json" \
+            -H "x-api-key: ${{ secrets.NEUARENA_PUBLISH_API_KEY }}" \
+            -d "{
+              \"slug\": \"${SLUG}\",
+              \"name\": \"${NAME}\",
+              \"iframeUrl\": \"${GAME_URL}\",
+              \"contentType\": \"${CONTENT_TYPE}\",
+              \"environment\": \"${ENV}\",
+              \"githubRepo\": \"${{ github.repository }}\",
+              \"githubRunId\": \"${{ github.run_id }}\"
+            }")
+
+          cat /tmp/register_response.json
+          echo ""
+
+          if [ "$HTTP_STATUS" = "200" ] || [ "$HTTP_STATUS" = "201" ]; then
+            echo "✅ Game registered successfully in NeuArena (HTTP $HTTP_STATUS)"
+          else
+            echo "⚠️  Registration returned HTTP $HTTP_STATUS — game is deployed but may need manual registration"
+          fi
